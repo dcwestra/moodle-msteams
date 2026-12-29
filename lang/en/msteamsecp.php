@@ -46,10 +46,10 @@ $string['recurrence_weekly']    = 'Weekly';
 $string['recurrence_monthly']   = 'Monthly';
 $string['recurrence_interval']  = 'Every';
 $string['recurrence_days']      = 'On these days';
-$string['recurrence_end_type']  = 'Ends';
-$string['recurrence_end_date']  = 'On date';
-$string['recurrence_end_count'] = 'After N occurrences';
-$string['recurrence_count']     = 'Number of occurrences';
+$string['recurrence_count']      = 'Number of occurrences';
+$string['recurrence_count_help'] = 'How many sessions this meeting runs for, counting the first one. A weekly meeting starting on 31 July with 3 occurrences runs on 31 July, 7 August and 14 August.
+
+Maximum 200. Each occurrence creates its own calendar invite and its own recording, so keep this to the number of sessions actually needed.';
 $string['recording_behavior']   = 'Recording behavior (recurring)';
 $string['recording_behavior_append']  = 'Keep all recordings (one per occurrence)';
 $string['recording_behavior_replace'] = 'Replace with latest recording';
@@ -91,6 +91,7 @@ $string['recording_pending']    = 'Recording will be available here once uploade
 $string['your_attendance']      = 'Your attendance';
 $string['attendance_credit_granted'] = 'Attendance credit granted — this activity is marked complete.';
 $string['attendance_no_credit']      = 'You attended {$a}% of the meeting. No credit threshold has been met yet.';
+$string['attendance_credit_partial'] = 'You have credit for {$a->credited} of {$a->total} sessions. Attend each remaining session, or watch its recording, to complete this activity.';
 
 // Status badges.
 $string['status_upcoming']  = 'Upcoming';
@@ -129,6 +130,7 @@ $string['error_graph_method']         = 'Unsupported HTTP method: {$a}';
 $string['error_recording_download']   = 'Recording download failed (HTTP {$a}).';
 $string['error_endtime_before_start'] = 'End time must be after start time.';
 $string['error_recurrence_count']     = 'Please enter a valid number of occurrences (minimum 1).';
+$string['error_recurrence_count_max'] = 'A recurring meeting can have at most {$a} occurrences.';
 $string['error_coorganiser_required']      = 'At least one co-organiser email is required. Without a co-organiser, learners will be held in the lobby with no one to admit them.';
 $string['error_coorganiser_email_invalid'] = 'One or more email addresses are not valid. Enter one email per line (or comma-separated).';
 
@@ -160,6 +162,12 @@ $string['privacy:metadata:watch_progress:last_position']   = 'The playback posit
 $string['privacy:export:attendance']                      = 'Attendance Records';
 $string['privacy:export:calendar_events']                 = 'Calendar Events';
 $string['privacy:export:watch_progress']                  = 'Recording Watch Progress';
+$string['privacy:metadata:chat_removals']                 = 'Record of removing the user from the Teams meeting chat after they completed the activity.';
+$string['privacy:metadata:chat_removals:userid']          = 'The ID of the user removed from the meeting chat.';
+$string['privacy:metadata:chat_removals:status']          = 'The outcome: removed, not in the chat, protected, waiting to retry, or failed.';
+$string['privacy:metadata:chat_removals:timemodified']    = 'When the removal was last attempted.';
+$string['privacy:metadata:graph:chatmembership']          = 'After the user completes a recurring meeting activity, their Microsoft 365 identity is used to remove them from that meeting\'s Teams chat.';
+$string['privacy:export:chat_removals']                   = 'Meeting Chat Removal';
 
 // Co-organisers.
 $string['coorganisers']      = 'Co-organisers';
@@ -201,6 +209,9 @@ $string['recording_completion_granted']           = '✅ Completion credited —
 $string['recording_progress']                     = 'You have watched {$a}% of this recording so far. Your progress is saved automatically, so you can leave and continue later.';
 $string['settings_recording_completion_threshold']      = 'Recording completion threshold (%)';
 $string['settings_recording_completion_threshold_desc'] = 'Percentage of the recording a learner must watch to receive course completion credit. Default is 80. Can be overridden per activity via "Minimum watch % required" in the activity\'s completion settings.';
+$string['settings_chat_cleanup_heading']      = 'Meeting chat cleanup';
+$string['settings_chat_cleanup_enabled']      = 'Remove completed learners from the meeting chat';
+$string['settings_chat_cleanup_enabled_desc'] = 'Applies to recurring meetings set to "Attend at least one session". Once a learner has completion, the scheduled task removes them from the Teams meeting chat so later sessions stop notifying them. The meeting organiser, co-organisers and anyone who can view attendance are never removed. Removals wait until two hours after a session ends. Each removal appears in the chat as a "removed from the chat" message.<br><br><strong>Requires</strong> the delegated Microsoft Graph permission <code>ChatMember.ReadWrite</code> on the app registration, with admin consent granted. The removal is made as the service account, which organises every meeting. The application permission ChatMember.ReadWrite.All is not needed and will not work: Teams only lets members of a chat remove people from it.';
 $string['next_session']       = 'Next Session';
 $string['all_sessions_ended'] = 'All sessions have ended.';
 $string['join_opens_in']      = 'Join link opens in {$a}';
@@ -213,7 +224,7 @@ $string['attendance_requirement_help'] = 'Controls what learners must do to comp
 
 **Attend at least one session** — learners earn completion by attending any single session or watching its recording. Calendar invites advance one session at a time. Recordings replace each other (only the latest is shown).
 
-**Attend all sessions** — learners must attend every session in the series, or watch each session\'s recording. All upcoming session invites are sent at enrolment. Each session recording is kept and available individually.';
+**Attend all sessions** — learners must attend every session in the series, or watch each session\'s recording. Completion is granted once the last session has ended and its attendance has been processed. A session that was never held (nobody attended and there is no recording) doesn\'t count. All upcoming session invites are sent at enrolment. Each session recording is kept and available individually.';
 
 // Completion rule descriptions (shown in course page completion status).
 $string['completion_attendance_desc']     = 'Attend a session';

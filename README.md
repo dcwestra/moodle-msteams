@@ -72,19 +72,27 @@ Per-meeting toggle. Recording starts automatically when the meeting begins.
 > Requires `AllowCloudRecording` and `AutoRecording` enabled in the Teams meeting policy on the service account.
 
 ### Recurring Meetings
-Daily, weekly (with day-of-week selection), and monthly recurrence. Series ends by date or occurrence count. Each occurrence is tracked individually for attendance and recording. The end date is inclusive — meetings scheduled on the end date are included regardless of time of day.
+Daily, weekly (with day-of-week selection), and monthly recurrence. Each occurrence is tracked individually for attendance and recording.
+
+A series is defined by **how many occurrences it runs for** — "Number of occurrences", counting the first session. A weekly meeting starting 31 July with 3 occurrences runs on 31 July, 7 August and 14 August. Maximum 200.
+
+The older "ends on date" option was removed in 1.7.2, because the resulting number of sessions wasn't visible from the form. Existing meetings that used an end date are converted to the equivalent occurrence count automatically on upgrade.
+
+Saving a recurring activity is idempotent: occurrence rows are reconciled against the schedule rather than rebuilt, so saving any number of times produces exactly one row per session. Editing a series keeps attendance history for sessions that have already run, and keeps existing calendar invites for sessions whose time hasn't changed. (Before 1.7.2, re-saving appended a duplicate row for every occurrence that had already started.)
 
 ### Attendance Requirement
 Controls the completion model for recurring meetings:
 
 | Setting | Attend at least one session | Attend all sessions |
 |---|---|---|
-| Completion | Credit on any single session | Credit required on every ended session |
+| Completion | Credit on any single session | Credit on every session that was held, granted once the series has finished |
 | Calendar invites | Rolling — next occurrence only; advances after each session | All upcoming occurrences sent at enrolment |
 | Recordings | Replace — only most recent shown | Append — every session recording kept |
 | View (recurring) | Last recording + next upcoming session | Full occurrence table with collapsible inline players |
 
 For single (non-recurring) meetings this setting has no effect.
+
+**Attend all sessions in detail (1.8.0+).** Credit can come from attending a session live or from watching its recording, and the two can be mixed across sessions. Completion is granted once every session has ended and its attendance has been processed. A session that was never held doesn't count: it has no attendance from anyone and no recording, for example one cancelled for a holiday. Teams publishes nothing for such a session, so it is settled by the 7-day attendance give-up rule. A series whose last session was cancelled therefore completes up to 7 days after it. While a series is in progress, learners see "You have credit for *X* of *Y* sessions" on the activity page. Before 1.8.0 attend-all completed as soon as a learner had credit on every session ended *so far*. Attending session 1 completed the activity and removed the invites for the rest.
 
 ### Attendance Percentage
 Attendance is calculated from the Graph attendance report using each participant's actual join/leave intervals. The denominator is the **scheduled meeting duration** (occurrence end time minus start time) — not the actual run time from the report. Using actual run time penalised on-time attendees when hosts joined early or ran late. Attendance is capped at 100%.
@@ -92,6 +100,11 @@ Attendance is calculated from the Graph attendance report using each participant
 Teams issues a **separate attendance report each time a meeting session restarts** (the last participant leaves and someone rejoins), and for a recurring meeting the online meeting ID is series-level — so Graph returns reports for every occurrence held so far, in no guaranteed order and across multiple pages. Each report is therefore matched to the occurrence its meeting start time is nearest to, and every report belonging to an occurrence is merged into one set of intervals per attendee. Overlapping presence is unioned so a participant reported in two sessions is counted once, not twice.
 
 Attendance is re-polled for 6 hours after an occurrence ends, so reports Teams publishes later than the 20-minute grace period are still picked up. Re-polling only ever adds — recorded duration, percentage and granted credit are never reduced by a later read. Attendees whose Teams address matches no Moodle account, and anonymous or dial-in participants who have no address at all, are named in the cron log rather than dropped silently.
+
+### Editing a Meeting
+Saving the activity only contacts Microsoft when the edit actually affects the meeting. Changing the name, start or end time, lobby setting, auto-record, recurrence, or the co-organiser list triggers a sync. Changing anything that is purely LMS-side — completion thresholds, recording mode, the description, grade or visibility settings — does not.
+
+This matters because syncing cancels and recreates the organiser's calendar event, which sends every co-organiser a cancellation followed by a fresh invite. Before 1.7.3 that happened on every save, so adjusting a completion percentage alarmed people who had nothing to do with the change.
 
 ### Recording Pipeline
 After a meeting ends, the scheduled task checks for a completed recording, downloads it via Graph, stores it in Moodle's file system under the `mod_msteamsecp` component, and renders it as an inline HTML5 video player on the activity page. No separate course activity is created.
@@ -120,7 +133,19 @@ Implements the Moodle 4.2+ `custom_completion` class (`mod_msteamsecp\completion
 - **Attend live** — learner attended at least the configured percentage of the actual meeting duration
 - **Watch recording** — learner watched at least the configured percentage of the recording
 
-Both rules respect the **attend once / attend all** setting for recurring meetings.
+Both rules respect the **attend once / attend all** setting for recurring meetings (see Attendance Requirement). Attend live accepts credit however it was earned; Watch recording counts only recordings watched.
+
+### Meeting Chat Cleanup (1.8.0, off by default)
+A learner who joins a session through the link becomes a member of that meeting's Teams chat. A recurring series here is one Teams meeting reused for every session, so that one chat carries every later session too. Completed learners already stop getting Outlook invites; with **Remove completed learners from the meeting chat** switched on, they are also removed from the chat, so later sessions stop notifying them.
+
+- **Applies to** recurring meetings set to *Attend at least one session* whose series still has a session to come. *Attend all sessions* is excluded: learners there complete only once the series has finished, when there is no session left to clean up after.
+- **Any route to completion counts.** That includes live attendance, recording watch, manual completion and threshold recalculation. The scheduled task reconciles against Moodle's completion records, so learners who completed before the feature was switched on are picked up too.
+- **Never removed:** the service account (organiser), the activity's co-organisers, and anyone with `mod/msteamsecp:viewattendance` on the activity (teachers, managers, admins).
+- **Timing:** nothing happens from 30 minutes before a session until 2 hours after it ends. This covers overrunning sessions and leaves learners time to copy links from the chat.
+- **Rejoining:** Teams re-adds anyone who joins a later session. Such a learner turns up in that session's attendance report and is removed again.
+- **Made as the service account.** Teams only lets members of a chat remove people from it. An application is never on the roster, so the application permission `ChatMember.ReadWrite.All` is refused (`AclCheckFailed`). The service account organises every meeting and is always on the roster, so its delegated token is used, scoped to `ChatMember.ReadWrite`. That token comes from a separate refresh of the stored refresh token. If the refresh fails, for example because consent hasn't been granted yet, chat cleanup pauses for an hour and the stored tokens are left alone. Meeting creation is unaffected.
+- **Visible to the chat:** each removal shows as "*X* was removed from the chat" to the remaining members.
+- **Bounded retries:** throttling stops the run. Transient errors back off from 15 minutes up to a day. Refusals (400/403) wait a day. After 10 attempts the learner is marked `failed`, and is only tried again if they join another session.
 
 ---
 
@@ -138,6 +163,7 @@ Both rules respect the **attend once / attend all** setting for recurring meetin
   - `OnlineMeetings.ReadWrite`
   - `Calendars.ReadWrite`
   - `User.Read.All`
+  - `ChatMember.ReadWrite` — **only for meeting chat cleanup.** Grant admin consent in the portal. No re-authorization of the service account is needed. Do **not** add the application permission `ChatMember.ReadWrite.All`: it is tenant-wide, and Teams refuses removals made with it.
 - Azure app registration redirect URI: `https://your-moodle/mod/msteamsecp/oauth_callback.php` (Web platform)
 - Teams Admin Center meeting policy on the service account:
   - `AllowCloudRecording = true`
@@ -171,6 +197,7 @@ Both rules respect the **attend once / attend all** setting for recurring meetin
 | Default lobby bypass | Default lobby bypass setting for new meetings |
 | Default attendance threshold % | Minimum attendance % for live attendance completion credit |
 | Recording completion threshold % | Watch % required for recording completion credit (default: 80). Overridable per activity via "Minimum watch % required" |
+| Remove completed learners from the meeting chat | Meeting chat cleanup (default: off). Needs delegated `ChatMember.ReadWrite` with admin consent |
 
 ---
 
@@ -182,19 +209,21 @@ msteamsecp/
 │   ├── src/recording_player.js          # HTML5 video tracker — high-water mark, AJAX completion
 │   └── build/recording_player.min.js
 ├── classes/
-│   ├── api/graph.php                    # Graph API client — meetings, calendar, attendance, recordings
+│   ├── api/graph.php                    # Graph API client — meetings, calendar, attendance, recordings, chat members
+│   ├── api/graph_exception.php          # Non-2xx Graph response, carrying the HTTP status
 │   ├── completion/custom_completion.php # Moodle 4.2+ custom completion class
 │   ├── external/
 │   │   └── mark_recording_complete.php  # Web service: grant completion at watch threshold
 │   ├── sync/
 │   │   ├── meeting_creator.php          # Create, update, delete, co-organiser sync
 │   │   ├── enrolment_handler.php        # Calendar push on enrol (all vs next); removal on complete
-│   │   └── post_event_processor.php     # Attendance, completion, recording pipeline, occurrence advance
+│   │   ├── post_event_processor.php     # Attendance, completion, recording pipeline, occurrence advance
+│   │   └── chat_cleanup.php             # Remove completed learners from the meeting chat (opt-in)
 │   ├── task/process_events.php          # Scheduled task wrapper (every 15 min)
 │   ├── privacy/provider.php             # GDPR Privacy API
 │   └── event/course_module_viewed.php
 ├── db/
-│   ├── install.xml                      # 5 tables
+│   ├── install.xml                      # 7 tables
 │   ├── access.php                       # Capabilities
 │   ├── services.php                     # Web service: mark_recording_complete
 │   ├── upgrade.php
@@ -227,6 +256,8 @@ msteamsecp/
 | `msteamsecp_attendance` | Per-user per-occurrence — join/leave times, duration %, credit, credit_method |
 | `msteamsecp_enrollee_events` | Per-user per-occurrence — Graph calendar event ID, removal state |
 | `msteamsecp_coorganisers` | Selected co-organisers per meeting instance |
+| `msteamsecp_watch_progress` | Per-user per-recording — unique watched ranges, resume position |
+| `msteamsecp_chat_removals` | Per-user per-activity — outcome of meeting chat cleanup (`removed`, `absent`, `protected`, `retry`, `failed`), attempts, next retry |
 
 ---
 
@@ -239,6 +270,7 @@ Runs every 15 minutes. For each occurrence past its end time (with a 20-minute g
 3. If **attend at least one** mode: advance incomplete users to next occurrence (rolling calendar push)
 4. Check for completed recording → match it to this occurrence → download → store in Moodle → inline player available
 5. Recording watch credit also triggers completion check via AMD player AJAX call
+6. If **meeting chat cleanup** is enabled: remove up to 100 completed learners from their meeting chats. This step never fails the task, so a Graph or permission problem here can't hold up attendance processing.
 
 Attendance keeps being re-polled for 6 hours after an occurrence ends to catch late reports. Both attendance and recording retrieval **give up 7 days after an occurrence ends** if nothing ever appears — an occurrence that was never actually held, such as a recurring session skipped for a holiday, produces neither, and without the cut-off it would be re-queried against Graph on every run forever. To make the cron try again for a specific occurrence, set `attendance_fetched = 0` or `recording_abandoned = 0` on its `msteamsecp_occurrences` row. Uploading a recording manually clears `recording_abandoned` automatically.
 
@@ -260,6 +292,7 @@ php admin/cli/scheduled_task.php --execute=\\mod_msteamsecp\\task\\process_event
 - IOMAD: the `local_iomad_observer::course_completed` observer will throw an exception if the course is not assigned to a company. This does not affect Moodle's own completion records — activity and course completion are written correctly before the IOMAD observer fires. Assign all courses to a company in IOMAD to prevent the exception.
 - Existing meetings created before 1.4.7 will not have Moodle calendar events. Open and re-save each activity to trigger the calendar sync.
 - Users sharing a computer who need manual completion credit: grant completion via Course → Reports → Activity completion → check the box for each affected user. The next cron run will stop sending them further invites.
+- Meeting chat cleanup removes learners only from the chat, not the meeting. A removed learner who still has the join link can join a later session, which re-adds them to the chat; the next run removes them again.
 
 ---
 
@@ -283,6 +316,9 @@ php admin/cli/scheduled_task.php --execute=\\mod_msteamsecp\\task\\process_event
 | 1.6.0 | `meeting_creator::update()` now runs the full sync pipeline on edit: PATCH onlineMeeting → rebuild occurrence rows with DST-correct expansion → delete/recreate the service account calendar event (Graph 405 workaround) → resend corrected Outlook invites → sync co-organisers. Fixes errant LMS calendar events on resave and DST-shifted occurrence times. |
 | 1.6.1 | Attendance % denominator changed to scheduled duration. Completion switched to OR logic so live attendance alone satisfies completion. Recording player scrubbing prevention fixed. Threshold recalculation on save added — but see 1.7.0, it threw on every save and never actually ran. |
 | 1.7.0 | Recording completion reworked around **unique watch time** with per-activity threshold and persistent, resumable progress (`msteamsecp_watch_progress` + `save_watch_progress` web service). Fixed `dml_read_exception` in `msteamsecp_recalculate_attendance_credit()` (selected a non-existent `occ.course`). Added the missing `upload_recording.php`. Backup now includes `lobby_bypass`, `attendance_requirement`, `completion_recording_pct`. |
+| 1.8.0 | **Meeting chat cleanup (opt-in).** Learners who complete a recurring *Attend at least one session* meeting can now be removed from its Teams chat, so later sessions stop notifying them. It is off by default and needs the delegated `ChatMember.ReadWrite` permission with admin consent. The removal is made as the service account: Teams refuses chat-member removals made with application permissions. Organiser, co-organisers and staff are never removed. The task waits two hours after a session ends, and retries are bounded. New table `msteamsecp_chat_removals`. Graph errors are now thrown as `graph_exception`, which carries the HTTP status; the error code and message are unchanged. **Attend all sessions fixed:** it completed a learner as soon as they had credit on every session ended *so far*, so attending session 1 completed the activity and removed the remaining invites. It now requires credit, live or recording, on every session that was held, and completes once the series has finished; sessions that were never held don't count. One shared rule (`attendance_requirement`) now serves the completion class, the cron, recording credit and threshold recalculation. Recalculation previously bypassed the requirement on activities using manual completion tracking. |
+| 1.7.3 | **Editing an activity no longer disturbs the meeting unless it needs to.** Saving used to re-sync with Microsoft every time, which cancels and recreates the organiser's calendar event and mails every co-organiser a cancellation plus a new invite — even when the edit only changed something like a completion threshold. The plugin now compares what changed and only contacts Microsoft when the meeting itself is affected. Also adds double-submit protection to the activity form, so a stray double-click can't create two Teams meetings. |
+| 1.7.2 | **Duplicate occurrence rows on re-save fixed.** Re-saving a recurring activity appended another full copy of every occurrence that had already started. Occurrence rows are now reconciled rather than rebuilt, so saving is idempotent. The "ends on date" recurrence option was removed in favour of an occurrence count, because the resulting number of sessions wasn't visible from the form (existing meetings are converted automatically). Upgrade de-duplicates existing occurrence rows without touching any that carry attendance data. |
 | 1.7.1 | **Live attendance credit fixed.** Recording retrieval and attendance fetching now give up 7 days after an occurrence ends (new `recording_abandoned` column) instead of re-querying Graph forever for a session that was never held. Next-occurrence invites now skip suspended and expired enrolments. The cron previously read a single attendance report per occurrence — `end()` of an unordered, unpaged list — with no correlation to the occurrence's date, then latched `attendance_fetched` permanently. On recurring meetings that routinely processed the wrong occurrence's report, so most attendees were never credited even at a 0% threshold. Reports are now paged in full, matched to the nearest occurrence, and merged per attendee (overlaps unioned); attendance is re-polled for 6 hours to catch late reports and abandoned after 7 days; unresolvable and anonymous attendees are logged instead of silently dropped. Email matching is now case-insensitive and understands Azure guest (`#EXT#`) addresses. Recordings are matched to their occurrence the same way — previously every occurrence in a series downloaded the first recording. Also: completion no longer breaks when an activity uses automatic completion with only "student must view" ticked, and `mark_recording_complete` is no longer exposed as a web service (it trusted a client-supplied watch percentage). |
 
 ---

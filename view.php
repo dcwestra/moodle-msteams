@@ -154,7 +154,25 @@ $attendance_records = $DB->get_records('msteamsecp_attendance',
 if (!empty($attendance_records)) {
     echo html_writer::tag('h3', get_string('your_attendance', 'mod_msteamsecp'));
     $credited = array_filter($attendance_records, fn($r) => $r->credit_granted);
-    if (!empty($credited)) {
+
+    // Attend-all: one credited session isn't completion, so say how far along
+    // the learner is instead of claiming the activity is complete.
+    $sessions = null;
+    $partial  = null;
+    if (!empty($credited) && \mod_msteamsecp\completion\attendance_requirement::is_all($instance)) {
+        $sessions = \mod_msteamsecp\completion\attendance_requirement::counted_sessions((int) $instance->id);
+        if (!\mod_msteamsecp\completion\attendance_requirement::is_met($instance, (int) $USER->id, false, $sessions)) {
+            $partial = (object) [
+                'credited' => count(array_intersect($sessions['ids'],
+                    array_map(fn($r) => (int) $r->occurrenceid, $credited))),
+                'total'    => count($sessions['ids']),
+            ];
+        }
+    }
+
+    if ($partial) {
+        echo $OUTPUT->notification(get_string('attendance_credit_partial', 'mod_msteamsecp', $partial), 'info');
+    } else if (!empty($credited)) {
         echo $OUTPUT->notification(get_string('attendance_credit_granted', 'mod_msteamsecp'), 'success');
     } else {
         $total_pct = max(array_column($attendance_records, 'attendance_pct'));

@@ -19,6 +19,7 @@ namespace mod_msteamsecp\sync;
 defined('MOODLE_INTERNAL') || die();
 
 use mod_msteamsecp\api\graph;
+use mod_msteamsecp\completion\attendance_requirement;
 use mod_msteamsecp\sync\enrolment_handler;
 
 class post_event_processor {
@@ -379,6 +380,13 @@ class post_event_processor {
             . count($participants) . ' participant(s), ' . $credited . ' credited'
             . ' (threshold ' . $threshold . '%).');
 
+        // The credits above were checked before this occurrence was latched,
+        // so for attend-all the series couldn't be settled yet. Re-polls don't
+        // need this: the latch already stands, so per-learner checks are final.
+        if ($first_fetch) {
+            $this->complete_settled_series((int) $occ->instanceid);
+        }
+
         // In 'all' mode learners already have invites for every occurrence —
         // no advancing needed. In 'any' mode push the next occurrence to
         // users who still haven't earned completion credit. Only on the first
@@ -554,6 +562,11 @@ class post_event_processor {
 
         mtrace("  msteamsecp: giving up on attendance for occurrence {$occ->id} ({$reason}) — "
             . 'more than ' . (self::ATTENDANCE_ABANDON_AFTER / DAYSECS) . ' days after it ended.');
+
+        // A session that was never held settles here with nobody's credit
+        // changing, so nothing else would notice that attend-all learners who
+        // came to every other session have now finished.
+        $this->complete_settled_series((int) $occ->instanceid);
     }
 
     // -------------------------------------------------------------------------
@@ -949,12 +962,8 @@ class post_event_processor {
     // -------------------------------------------------------------------------
 
     /**
-     * Grant completion only if the user has met the attendance_requirement.
-     *
-     * 'any' mode: credit on this occurrence is sufficient — grant immediately.
-     * 'all' mode: only grant when the user has credit_granted = 1 on every
-     *             ended occurrence in the series (whether via live attendance
-     *             or recording watch).
+     * Grant completion if the user has met the activity's attendance
+     * requirement (see attendance_requirement).
      *
      * @param int    $userid
      * @param object $occ  Occurrence record (must have instanceid and course)
@@ -963,31 +972,78 @@ class post_event_processor {
         global $DB;
 
         $instance = $DB->get_record('msteamsecp', ['id' => $occ->instanceid]);
-        if (!$instance) {
+        if ($instance) {
+            $this->grant_completion_if_met($userid, $instance);
+        }
+    }
+
+    /**
+     * Grant completion if the user has met the attendance requirement.
+     *
+     * The check matters even though automatic completion re-derives the state
+     * through custom_completion: with manual completion tracking
+     * update_state() sets COMPLETE directly, so this is the only gate.
+     *
+     * @param int        $userid
+     * @param object     $instance  msteamsecp record
+     * @param array|null $sessions  attendance_requirement::counted_sessions(), when checking many users
+     */
+    public function grant_completion_if_met(int $userid, object $instance, ?array $sessions = null): void {
+        if (attendance_requirement::is_met($instance, $userid, false, $sessions)) {
+            $this->grant_completion($userid, (int) $instance->course, (int) $instance->id);
+        }
+    }
+
+    /**
+     * Complete every attend-all learner who has now met the requirement.
+     *
+     * Attend-all completion waits for the whole series to settle, and the
+     * moment it settles is an occurrence being latched — not a learner's
+     * credit changing — so per-learner checks can't catch it. Only learners
+     * with some credit and no completion yet are checked.
+     *
+     * @param int $instanceid
+     */
+    private function complete_settled_series(int $instanceid): void {
+        global $DB;
+
+        $instance = $DB->get_record('msteamsecp', ['id' => $instanceid]);
+        if (!$instance || !attendance_requirement::is_all($instance)) {
             return;
         }
 
-        if (($instance->attendance_requirement ?? 'any') !== 'all') {
-            // 'any' mode — one credit is enough.
-            $this->grant_completion($userid, $occ->course, $occ->instanceid);
+        $sessions = attendance_requirement::counted_sessions($instanceid);
+        if (!$sessions['settled']) {
             return;
         }
 
-        // 'all' mode — every ended occurrence must have credit for this user.
-        $ended_count = $DB->count_records_select(
-            'msteamsecp_occurrences',
-            "instanceid = :instanceid AND status = 'ended'",
-            ['instanceid' => $occ->instanceid]
+        $cmid = $this->get_cmid_for_instance($instanceid);
+        if (!$cmid) {
+            return;
+        }
+
+        $userids = $DB->get_fieldset_sql(
+            "SELECT DISTINCT att.userid
+               FROM {msteamsecp_attendance} att
+              WHERE att.instanceid = :instanceid
+                AND att.credit_granted = 1
+                AND NOT EXISTS (
+                    SELECT 1
+                      FROM {course_modules_completion} cmc
+                     WHERE cmc.coursemoduleid = :cmid
+                       AND cmc.userid = att.userid
+                       AND cmc.completionstate >= 1
+                )",
+            ['instanceid' => $instanceid, 'cmid' => $cmid]
         );
 
-        $credited_count = $DB->count_records_select(
-            'msteamsecp_attendance',
-            'instanceid = :instanceid AND userid = :userid AND credit_granted = 1',
-            ['instanceid' => $occ->instanceid, 'userid' => $userid]
-        );
+        foreach ($userids as $userid) {
+            $this->grant_completion_if_met((int) $userid, $instance, $sessions);
+        }
 
-        if ($ended_count > 0 && $credited_count >= $ended_count) {
-            $this->grant_completion($userid, $occ->course, $occ->instanceid);
+        if (!empty($userids)) {
+            mtrace("  msteamsecp: attend-all series {$instanceid} has finished — checked "
+                . count($userids) . ' learner(s) for completion.');
         }
     }
 

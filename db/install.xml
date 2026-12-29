@@ -142,6 +142,29 @@
       </INDEXES>
     </TABLE>
 
+    <!-- Removal of completed learners from the Teams meeting chat (chat_cleanup) -->
+    <TABLE NAME="msteamsecp_chat_removals" COMMENT="Removal of completed learners from the Teams meeting chat">
+      <FIELDS>
+        <FIELD NAME="id"           TYPE="int"  LENGTH="10"  NOTNULL="true" SEQUENCE="true"/>
+        <FIELD NAME="instanceid"   TYPE="int"  LENGTH="10"  NOTNULL="true"/>
+        <FIELD NAME="userid"       TYPE="int"  LENGTH="10"  NOTNULL="true"/>
+        <FIELD NAME="status"       TYPE="char" LENGTH="10"  NOTNULL="true" DEFAULT="retry"/>
+        <FIELD NAME="attempts"     TYPE="int"  LENGTH="5"   NOTNULL="true" DEFAULT="0"/>
+        <FIELD NAME="nextrun"      TYPE="int"  LENGTH="10"  NOTNULL="true" DEFAULT="0"/>
+        <FIELD NAME="lasterror"    TYPE="char" LENGTH="255" NOTNULL="false"/>
+        <FIELD NAME="timecreated"  TYPE="int"  LENGTH="10"  NOTNULL="true" DEFAULT="0"/>
+        <FIELD NAME="timemodified" TYPE="int"  LENGTH="10"  NOTNULL="true" DEFAULT="0"/>
+      </FIELDS>
+      <KEYS>
+        <KEY NAME="primary"     TYPE="primary" FIELDS="id"/>
+        <KEY NAME="fk_instance" TYPE="foreign" FIELDS="instanceid" REFTABLE="msteamsecp" REFFIELDS="id"/>
+      </KEYS>
+      <INDEXES>
+        <INDEX NAME="idx_instance_user" UNIQUE="true"  FIELDS="instanceid, userid"/>
+        <INDEX NAME="idx_status_nextrun" UNIQUE="false" FIELDS="status, nextrun"/>
+      </INDEXES>
+    </TABLE>
+
     <!-- Co-organisers entered as email addresses per meeting instance -->
     <TABLE NAME="msteamsecp_coorganisers" COMMENT="Email-based co-organisers per meeting">
       <FIELDS>

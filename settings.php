@@ -220,4 +220,18 @@ if ($hassiteconfig) {
         get_string('settings_recording_completion_threshold_desc', 'mod_msteamsecp'),
         '80', PARAM_INT
     ));
+
+    // ── Meeting chat cleanup ──────────────────────────────────────────────
+    $settings->add(new admin_setting_heading(
+        'mod_msteamsecp/chat_cleanup_heading',
+        get_string('settings_chat_cleanup_heading', 'mod_msteamsecp'), ''
+    ));
+
+    // Off by default: needs a Graph permission most tenants won't have granted
+    // yet, and its effect (removal from a live Teams chat) is visible to users.
+    $settings->add(new admin_setting_configcheckbox(
+        'mod_msteamsecp/chat_cleanup_enabled',
+        get_string('settings_chat_cleanup_enabled', 'mod_msteamsecp'),
+        get_string('settings_chat_cleanup_enabled_desc', 'mod_msteamsecp'), 0
+    ));
 }

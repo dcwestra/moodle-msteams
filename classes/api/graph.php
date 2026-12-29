@@ -28,6 +28,17 @@ class graph {
     /** Safety bound on @odata.nextLink following so a paging loop can't hang cron. */
     const MAX_PAGES = 20;
 
+    /**
+     * Scope requested for the chat-cleanup token.
+     *
+     * Removing someone from a Teams chat must be done by a member of that
+     * chat's roster — an app is never on the roster, so application
+     * permissions (ChatMember.ReadWrite.All) are refused with AclCheckFailed.
+     * The service account organises every meeting and is always on its chat's
+     * roster, so the removal is made with its delegated token instead.
+     */
+    const CHAT_SCOPE = 'https://graph.microsoft.com/ChatMember.ReadWrite offline_access';
+
     // ── App-only token (client credentials) ───────────────────────────────────
     /** @var string|null Cached app-only access token */
     private $token = null;
@@ -41,6 +52,12 @@ class graph {
 
     /** @var int Delegated token expiry unix timestamp */
     private $delegated_token_expires = 0;
+
+    /** @var string|null Cached delegated access token carrying ChatMember.ReadWrite */
+    private $chat_token = null;
+
+    /** @var int Chat token expiry unix timestamp */
+    private $chat_token_expires = 0;
 
     // ── Config ────────────────────────────────────────────────────────────────
     /** @var string Azure tenant ID */
@@ -57,6 +74,9 @@ class graph {
 
     /** @var string|null Resolved object ID of the service account */
     private $service_account_id = null;
+
+    /** @var array Per-request cache of get_user_by_email() lookups, keyed by lower-cased address */
+    private $user_cache = [];
 
     public function __construct() {
         $this->tenant_id           = get_config('mod_msteamsecp', 'tenant_id');
@@ -76,7 +96,7 @@ class graph {
      *
      * @return string Object ID (GUID)
      */
-    private function get_service_account_id(): string {
+    public function get_service_account_id(): string {
         if ($this->service_account_id) {
             return $this->service_account_id;
         }
@@ -103,14 +123,26 @@ class graph {
      * @return array Graph user object (id, mail, displayName)
      */
     public function get_user_by_email(string $email): array {
+        $key = \core_text::strtolower(trim($email));
+
+        // Creating a meeting resolves the same co-organiser addresses more than
+        // once (once for the onlineMeeting attendees, again for the calendar
+        // event, again during sync_coorganisers). Each lookup is a blocking
+        // round-trip inside the form POST, so cache them for the request.
+        if (array_key_exists($key, $this->user_cache)) {
+            return $this->user_cache[$key];
+        }
+
         try {
-            return $this->request('GET',
+            $this->user_cache[$key] = $this->request('GET',
                 '/users/' . urlencode($email) . '?$select=id,mail,displayName,userPrincipalName'
             );
         } catch (\Throwable $e) {
             debugging('msteamsecp: could not look up user ' . $email . ': ' . $e->getMessage(), \DEBUG_DEVELOPER);
-            return [];
+            $this->user_cache[$key] = [];
         }
+
+        return $this->user_cache[$key];
     }
 
     // -------------------------------------------------------------------------
@@ -393,6 +425,161 @@ class graph {
     }
 
     // -------------------------------------------------------------------------
+    // Meeting chat membership (chat cleanup)
+    // -------------------------------------------------------------------------
+
+    /**
+     * Resolve the Teams chat thread belonging to an online meeting.
+     *
+     * Read from the meeting's own chatInfo.threadId — never derived from the
+     * meeting ID or join URL, whose formats Microsoft says not to parse.
+     * The plugin's recurring series are a single onlineMeeting reused for
+     * every session, so this is one chat for the whole series.
+     *
+     * @param string $meeting_id  Graph onlineMeeting ID
+     * @return string|null        Chat thread ID, or null if the meeting has no chat
+     */
+    public function get_meeting_chat_id(string $meeting_id): ?string {
+        $meeting = $this->request(
+            'GET',
+            '/users/' . urlencode($this->get_service_account_id())
+                . '/onlineMeetings/' . urlencode($meeting_id)
+        );
+
+        $thread = trim((string) ($meeting['chatInfo']['threadId'] ?? ''));
+        return $thread !== '' ? $thread : null;
+    }
+
+    /**
+     * List the members of a chat, as the service account.
+     *
+     * @param string $chat_id
+     * @return array  conversationMember objects (id, userId, email, roles, ...)
+     */
+    public function get_chat_members(string $chat_id): array {
+        return $this->request_paged(
+            '/chats/' . rawurlencode($chat_id) . '/members',
+            $this->get_delegated_chat_token()
+        );
+    }
+
+    /**
+     * Remove one member from a chat, as the service account.
+     *
+     * @param string $chat_id
+     * @param string $membership_id  conversationMember id from get_chat_members()
+     * @throws graph_exception       With httpcode set — 404 means already gone
+     */
+    public function remove_chat_member(string $chat_id, string $membership_id): void {
+        $this->request(
+            'DELETE',
+            '/chats/' . rawurlencode($chat_id) . '/members/' . rawurlencode($membership_id),
+            null,
+            false,
+            $this->get_delegated_chat_token()
+        );
+    }
+
+    /**
+     * Delegated access token for the service account carrying ChatMember.ReadWrite.
+     *
+     * Redeems the same stored refresh token as get_delegated_token(), but in a
+     * separate request for CHAT_SCOPE, and — unlike get_delegated_token() —
+     * never clears the stored tokens when that fails. The usual failure is that
+     * ChatMember.ReadWrite hasn't been granted admin consent yet; wiping the
+     * refresh token over that would break meeting creation until someone
+     * re-authorized the service account. A failure here only stops chat cleanup.
+     *
+     * @return string
+     * @throws \moodle_exception  error_graph_auth, message prefixed 'chat cleanup:'
+     */
+    public function get_delegated_chat_token(): string {
+        if ($this->chat_token && time() < ($this->chat_token_expires - 60)) {
+            return $this->chat_token;
+        }
+
+        $cached_access  = get_config('mod_msteamsecp', 'delegated_chat_access_token');
+        $cached_expires = (int) get_config('mod_msteamsecp', 'delegated_chat_token_expires');
+        if ($cached_access && time() < ($cached_expires - 60)) {
+            $this->chat_token         = $cached_access;
+            $this->chat_token_expires = $cached_expires;
+            return $this->chat_token;
+        }
+
+        $encrypted_refresh = get_config('mod_msteamsecp', 'delegated_refresh_token');
+        if (empty($encrypted_refresh)) {
+            throw new \moodle_exception('error_graph_auth', 'mod_msteamsecp', '',
+                'chat cleanup: the service account has not been authorized (no delegated refresh token).');
+        }
+
+        try {
+            $refresh_token = self::decrypt_token($encrypted_refresh);
+        } catch (\Throwable $e) {
+            $refresh_token = '';
+        }
+        if ($refresh_token === '' || $refresh_token === false) {
+            throw new \moodle_exception('error_graph_auth', 'mod_msteamsecp', '',
+                'chat cleanup: the stored refresh token could not be decrypted.');
+        }
+
+        $url  = 'https://login.microsoftonline.com/' . $this->tenant_id . '/oauth2/v2.0/token';
+        $body = 'grant_type=refresh_token'
+              . '&client_id=' . rawurlencode($this->client_id)
+              . '&client_secret=' . rawurlencode($this->client_secret)
+              . '&refresh_token=' . rawurlencode($refresh_token)
+              . '&scope=' . rawurlencode(self::CHAT_SCOPE);
+
+        $ch = curl_init();
+        curl_setopt_array($ch, [
+            CURLOPT_URL            => $url,
+            CURLOPT_POST           => true,
+            CURLOPT_POSTFIELDS     => $body,
+            CURLOPT_RETURNTRANSFER => true,
+            CURLOPT_TIMEOUT        => 30,
+            CURLOPT_HTTPHEADER     => ['Content-Type: application/x-www-form-urlencoded'],
+        ]);
+        $raw  = curl_exec($ch);
+        $code = curl_getinfo($ch, CURLINFO_HTTP_CODE);
+        curl_close($ch);
+
+        $data = is_string($raw) ? json_decode($raw, true) : null;
+
+        if ($code < 200 || $code >= 300 || empty($data['access_token'])) {
+            // Deliberately no unset_config() here — see the docblock.
+            $msg = $data['error_description'] ?? $data['error'] ?? "HTTP $code";
+            throw new \moodle_exception('error_graph_auth', 'mod_msteamsecp', '',
+                'chat cleanup: could not get a ChatMember.ReadWrite token for the service account ('
+                . \core_text::substr((string) $msg, 0, 300) . '). Stored tokens were left untouched.');
+        }
+
+        // Microsoft issues a fresh refresh token on every redemption; keep the
+        // newest, exactly as get_delegated_token() does. The original
+        // authorization date (delegated_token_stored_at) is left alone.
+        if (!empty($data['refresh_token'])) {
+            set_config('delegated_refresh_token', self::encrypt_token($data['refresh_token']), 'mod_msteamsecp');
+        }
+
+        $expires = time() + (int) ($data['expires_in'] ?? 3600);
+        set_config('delegated_chat_access_token', $data['access_token'], 'mod_msteamsecp');
+        set_config('delegated_chat_token_expires', $expires, 'mod_msteamsecp');
+
+        $this->chat_token         = $data['access_token'];
+        $this->chat_token_expires = $expires;
+
+        return $this->chat_token;
+    }
+
+    /**
+     * Forget the cached chat token, e.g. after Graph rejected it with a 401.
+     */
+    public function clear_chat_token(): void {
+        $this->chat_token         = null;
+        $this->chat_token_expires = 0;
+        unset_config('delegated_chat_access_token', 'mod_msteamsecp');
+        unset_config('delegated_chat_token_expires', 'mod_msteamsecp');
+    }
+
+    // -------------------------------------------------------------------------
     // Token management
     // -------------------------------------------------------------------------
 
@@ -615,30 +802,22 @@ class graph {
     // -------------------------------------------------------------------------
 
     /**
-     * Make an authenticated Graph API request.
-     *
-     * @param string     $method     GET | POST | PATCH | DELETE
-     * @param string     $path       Graph path starting with /
-     * @param array|null $body       Request body (will be JSON-encoded)
-     * @param bool       $delegated  If true, use delegated token instead of app-only token
-     * @return array                 Decoded JSON response (empty array for 204)
-     */
-    /**
      * GET a collection endpoint, following @odata.nextLink until exhausted.
      *
      * Graph pages collection responses. Reading only $response['value'] returns
      * the first page and silently drops the rest — which for a long-running
      * recurring meeting means losing older attendance reports and recordings.
      *
-     * @param string $path  Path relative to GRAPH_BASE
-     * @return array        Concatenated 'value' entries from every page
+     * @param string      $path    Path relative to GRAPH_BASE
+     * @param string|null $bearer  Explicit access token; see request()
+     * @return array               Concatenated 'value' entries from every page
      */
-    public function request_paged(string $path): array {
+    public function request_paged(string $path, ?string $bearer = null): array {
         $items = [];
         $pages = 0;
 
         while ($path !== '' && $pages < self::MAX_PAGES) {
-            $response = $this->request('GET', $path);
+            $response = $this->request('GET', $path, null, false, $bearer);
             $pages++;
 
             foreach ($response['value'] ?? [] as $item) {
@@ -658,7 +837,21 @@ class graph {
         return $items;
     }
 
-    public function request(string $method, string $path, ?array $body = null, bool $delegated = false): array {
+    /**
+     * Make an authenticated Graph API request.
+     *
+     * @param string      $method     GET | POST | PATCH | DELETE
+     * @param string      $path       Graph path starting with /
+     * @param array|null  $body       Request body (will be JSON-encoded)
+     * @param bool        $delegated  If true, use delegated token instead of app-only token
+     * @param string|null $bearer     Explicit access token, overriding both. Used for
+     *                                the chat-cleanup token, which is a delegated token
+     *                                with a different scope (get_delegated_chat_token()).
+     * @return array                  Decoded JSON response (empty array for 204)
+     * @throws graph_exception        On any non-2xx status
+     */
+    public function request(string $method, string $path, ?array $body = null, bool $delegated = false,
+            ?string $bearer = null): array {
         global $CFG;
         // Moodle's \curl class lives in lib/filelib.php — not always autoloaded in cron context.
         require_once($CFG->libdir . '/filelib.php');
@@ -667,7 +860,7 @@ class graph {
         $curl = new \curl(['ignoresecurity' => true]);
         $curl->setopt(['CURLOPT_RETURNTRANSFER' => true, 'CURLOPT_TIMEOUT' => 60]);
         $curl->setHeader([
-            'Authorization: Bearer ' . ($delegated ? $this->get_delegated_token() : $this->get_token()),
+            'Authorization: Bearer ' . ($bearer ?? ($delegated ? $this->get_delegated_token() : $this->get_token())),
             'Content-Type: application/json',
             'Accept: application/json',
             'Prefer: include-unknown-enum-members',
@@ -698,14 +891,16 @@ class graph {
             return []; // No content — success.
         }
 
+        // graph_exception extends moodle_exception with the same error code and
+        // message as before; it only adds the HTTP status for callers that need it.
         if ($code === 401) {
             $this->token = null;
-            throw new \moodle_exception('error_graph_auth', 'mod_msteamsecp', '', 'Token rejected (401)');
+            throw new graph_exception('error_graph_auth', 'Token rejected (401)', 401, (string) $raw);
         }
 
         if ($code < 200 || $code >= 300) {
-            throw new \moodle_exception('error_graph_request', 'mod_msteamsecp', '',
-                "HTTP $code for $method $path: " . substr($raw, 0, 500));
+            throw new graph_exception('error_graph_request',
+                "HTTP $code for $method $path: " . substr((string) $raw, 0, 500), (int) $code, (string) $raw);
         }
 
         if (empty($raw)) {
