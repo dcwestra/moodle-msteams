@@ -402,5 +402,31 @@ function xmldb_msteamsecp_upgrade($oldversion) {
         upgrade_mod_savepoint(true, 2026073100, 'msteamsecp');
     }
 
+    if ($oldversion < 2026122900) {
+        // Meeting chat cleanup: one row per (instance, learner) recording the
+        // outcome of removing a completed learner from the Teams meeting chat.
+        // The feature itself is off until an admin enables it in settings.
+        $table = new xmldb_table('msteamsecp_chat_removals');
+        $table->add_field('id',           XMLDB_TYPE_INTEGER, '10',  null, XMLDB_NOTNULL, XMLDB_SEQUENCE);
+        $table->add_field('instanceid',   XMLDB_TYPE_INTEGER, '10',  null, XMLDB_NOTNULL);
+        $table->add_field('userid',       XMLDB_TYPE_INTEGER, '10',  null, XMLDB_NOTNULL);
+        $table->add_field('status',       XMLDB_TYPE_CHAR,    '10',  null, XMLDB_NOTNULL, null, 'retry');
+        $table->add_field('attempts',     XMLDB_TYPE_INTEGER, '5',   null, XMLDB_NOTNULL, null, '0');
+        $table->add_field('nextrun',      XMLDB_TYPE_INTEGER, '10',  null, XMLDB_NOTNULL, null, '0');
+        $table->add_field('lasterror',    XMLDB_TYPE_CHAR,    '255', null, null);
+        $table->add_field('timecreated',  XMLDB_TYPE_INTEGER, '10',  null, XMLDB_NOTNULL, null, '0');
+        $table->add_field('timemodified', XMLDB_TYPE_INTEGER, '10',  null, XMLDB_NOTNULL, null, '0');
+        $table->add_key('primary',     XMLDB_KEY_PRIMARY, ['id']);
+        $table->add_key('fk_instance', XMLDB_KEY_FOREIGN, ['instanceid'], 'msteamsecp', ['id']);
+        $table->add_index('idx_instance_user',  XMLDB_INDEX_UNIQUE,    ['instanceid', 'userid']);
+        $table->add_index('idx_status_nextrun', XMLDB_INDEX_NOTUNIQUE, ['status', 'nextrun']);
+
+        if (!$dbman->table_exists($table)) {
+            $dbman->create_table($table);
+        }
+
+        upgrade_mod_savepoint(true, 2026122900, 'msteamsecp');
+    }
+
     return true;
 }

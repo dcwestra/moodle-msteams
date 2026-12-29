@@ -29,15 +29,16 @@ class custom_completion extends \core_completion\activity_custom_completion {
         $this->validate_rule($rule);
 
         $instance = $DB->get_record('msteamsecp', ['id' => $this->cm->instance], '*', MUST_EXIST);
-        $userid   = $this->userid;
 
-        $all_mode = ($instance->attendance_requirement ?? 'any') === 'all';
-
+        // Both rules apply the activity's attendance requirement (one session /
+        // every held session); see attendance_requirement. The attendance rule
+        // accepts credit however it was earned, the recording rule only credit
+        // from watching a recording.
         if ($rule === 'completion_attendance') {
             if (empty($instance->completion_attendance)) {
                 return COMPLETION_INCOMPLETE;
             }
-            return $this->check_attendance($instance, $userid, $all_mode)
+            return attendance_requirement::is_met($instance, $this->userid)
                 ? COMPLETION_COMPLETE
                 : COMPLETION_INCOMPLETE;
         }
@@ -46,7 +47,7 @@ class custom_completion extends \core_completion\activity_custom_completion {
             if (empty($instance->completion_recording)) {
                 return COMPLETION_INCOMPLETE;
             }
-            return $this->check_recording($instance, $userid, $all_mode)
+            return attendance_requirement::is_met($instance, $this->userid, true)
                 ? COMPLETION_COMPLETE
                 : COMPLETION_INCOMPLETE;
         }
@@ -130,71 +131,5 @@ class custom_completion extends \core_completion\activity_custom_completion {
         // activity set to automatic completion with only "student must view"
         // ticked impossible to ever complete.
         return $active === 0 ? COMPLETION_COMPLETE : COMPLETION_INCOMPLETE;
-    }
-
-    // -------------------------------------------------------------------------
-    // Private helpers
-    // -------------------------------------------------------------------------
-
-    private function check_attendance(object $instance, int $userid, bool $all_mode): bool {
-        global $DB;
-
-        if ($all_mode) {
-            $ended_count = $DB->count_records_select(
-                'msteamsecp_occurrences',
-                "instanceid = :instanceid AND status = 'ended'",
-                ['instanceid' => $instance->id]
-            );
-            if ($ended_count === 0) {
-                return false;
-            }
-            $credited_count = $DB->count_records_select(
-                'msteamsecp_attendance',
-                'instanceid = :instanceid AND userid = :userid AND credit_granted = 1',
-                ['instanceid' => $instance->id, 'userid' => $userid]
-            );
-            return $credited_count >= $ended_count;
-        }
-
-        // 'any' mode — one credit is enough.
-        return $DB->record_exists_select(
-            'msteamsecp_attendance',
-            'instanceid = :instanceid AND userid = :userid AND credit_granted = 1',
-            ['instanceid' => $instance->id, 'userid' => $userid]
-        );
-    }
-
-    private function check_recording(object $instance, int $userid, bool $all_mode): bool {
-        global $DB;
-
-        // Recording completion is granted server-side by save_watch_progress,
-        // which hands off to the mark_recording_complete class once accumulated
-        // unique watch time crosses the threshold; that sets
-        // credit_method='recording'. We check for any attendance record with
-        // credit granted via recording.
-        if ($all_mode) {
-            $ended_count = $DB->count_records_select(
-                'msteamsecp_occurrences',
-                "instanceid = :instanceid AND status = 'ended'",
-                ['instanceid' => $instance->id]
-            );
-            if ($ended_count === 0) {
-                return false;
-            }
-            $credited_count = $DB->count_records_select(
-                'msteamsecp_attendance',
-                "instanceid = :instanceid AND userid = :userid AND credit_granted = 1
-                 AND credit_method = 'recording'",
-                ['instanceid' => $instance->id, 'userid' => $userid]
-            );
-            return $credited_count >= $ended_count;
-        }
-
-        return $DB->record_exists_select(
-            'msteamsecp_attendance',
-            "instanceid = :instanceid AND userid = :userid AND credit_granted = 1
-             AND credit_method = 'recording'",
-            ['instanceid' => $instance->id, 'userid' => $userid]
-        );
     }
 }

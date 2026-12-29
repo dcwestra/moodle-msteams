@@ -183,6 +183,7 @@ function msteamsecp_delete_instance(int $id): bool {
     }
     $DB->delete_records('msteamsecp_occurrences',   ['instanceid' => $id]);
     $DB->delete_records('msteamsecp_coorganisers',  ['instanceid' => $id]);
+    $DB->delete_records('msteamsecp_chat_removals', ['instanceid' => $id]);
     $DB->delete_records('event',                    ['modulename' => 'msteamsecp', 'instance' => $id]);
     $DB->delete_records('msteamsecp',               ['id'         => $id]);
 
@@ -373,7 +374,9 @@ function msteamsecp_recalculate_attendance_credit(int $instanceid, int $new_thre
                 'credit_method'  => 'live',
                 'timemodified'   => time(),
             ]);
-            $processor->grant_completion($att->userid, $instance->course, $instanceid);
+            // Respect the attendance requirement: in attend-all mode one newly
+            // qualifying session isn't completion on its own.
+            $processor->grant_completion_if_met((int) $att->userid, $instance);
         }
     }
 }

@@ -8,11 +8,13 @@
  *   - msteamsecp_attendance   : join/leave times, duration, attendance %, credit granted
  *   - msteamsecp_enrollee_events : Graph calendar event IDs pushed to user's calendar
  *   - msteamsecp_watch_progress  : recording watch time, watched ranges, last position
+ *   - msteamsecp_chat_removals   : outcome of removing the user from the Teams meeting chat
  *
  * On deletion:
  *   - Attendance records are anonymised (userid set to 0) — stats are preserved
  *   - Enrollee event records are hard deleted (they are purely operational/personal)
  *   - Watch progress records are hard deleted (purely operational/personal)
+ *   - Chat removal records are hard deleted (purely operational)
  *
  * @package    mod_msteamsecp
  * @copyright  2026 Eyecare Partners
@@ -70,9 +72,16 @@ class provider implements
             'last_position'   => 'privacy:metadata:watch_progress:last_position',
         ], 'privacy:metadata:watch_progress');
 
+        $collection->add_database_table('msteamsecp_chat_removals', [
+            'userid'       => 'privacy:metadata:chat_removals:userid',
+            'status'       => 'privacy:metadata:chat_removals:status',
+            'timemodified' => 'privacy:metadata:chat_removals:timemodified',
+        ], 'privacy:metadata:chat_removals');
+
         $collection->add_external_location_link('microsoft_graph', [
-            'email'    => 'privacy:metadata:graph:email',
-            'calendar' => 'privacy:metadata:graph:calendar',
+            'email'          => 'privacy:metadata:graph:email',
+            'calendar'       => 'privacy:metadata:graph:calendar',
+            'chatmembership' => 'privacy:metadata:graph:chatmembership',
         ], 'privacy:metadata:graph');
 
         return $collection;
@@ -124,6 +133,19 @@ class provider implements
             'userid'   => $userid,
         ]);
 
+        // Meeting chat removals.
+        $sql = "SELECT ctx.id
+                  FROM {context} ctx
+                  JOIN {course_modules} cm ON cm.id = ctx.instanceid AND ctx.contextlevel = :ctxlevel
+                  JOIN {modules} md ON md.id = cm.module AND md.name = 'msteamsecp'
+                  JOIN {msteamsecp} m ON m.id = cm.instance
+                  JOIN {msteamsecp_chat_removals} cr ON cr.instanceid = m.id AND cr.userid = :userid";
+
+        $contextlist->add_from_sql($sql, [
+            'ctxlevel' => CONTEXT_MODULE,
+            'userid'   => $userid,
+        ]);
+
         return $contextlist;
     }
 
@@ -161,6 +183,16 @@ class provider implements
                   FROM {msteamsecp_watch_progress} wp
                   JOIN {msteamsecp} m ON m.id = wp.instanceid
                   JOIN {course_modules} cm ON cm.instance = m.id
+                  JOIN {context} ctx ON ctx.instanceid = cm.id AND ctx.contextlevel = :ctxlevel
+                 WHERE ctx.id = :ctxid";
+
+        $userlist->add_from_sql('userid', $sql, $params);
+
+        $sql = "SELECT cr.userid
+                  FROM {msteamsecp_chat_removals} cr
+                  JOIN {msteamsecp} m ON m.id = cr.instanceid
+                  JOIN {course_modules} cm ON cm.instance = m.id
+                  JOIN {modules} md ON md.id = cm.module AND md.name = 'msteamsecp'
                   JOIN {context} ctx ON ctx.instanceid = cm.id AND ctx.contextlevel = :ctxlevel
                  WHERE ctx.id = :ctxid";
 
@@ -276,6 +308,20 @@ class provider implements
                     (object) ['records' => array_values($export_progress)]
                 );
             }
+
+            // Export meeting chat removal outcome.
+            $removal = $DB->get_record('msteamsecp_chat_removals',
+                ['instanceid' => $cm->instance, 'userid' => $userid]);
+
+            if ($removal) {
+                writer::with_context($context)->export_data(
+                    [get_string('privacy:export:chat_removals', 'mod_msteamsecp')],
+                    (object) [
+                        'status'       => $removal->status,
+                        'last_updated' => transform::datetime($removal->timemodified),
+                    ]
+                );
+            }
         }
     }
 
@@ -309,6 +355,9 @@ class provider implements
 
         // Hard delete watch progress records.
         $DB->delete_records('msteamsecp_watch_progress', ['instanceid' => $cm->instance]);
+
+        // Hard delete meeting chat removal records.
+        $DB->delete_records('msteamsecp_chat_removals', ['instanceid' => $cm->instance]);
     }
 
     /**
@@ -356,6 +405,13 @@ class provider implements
               WHERE instanceid = :instanceid AND userid $in_sql",
             $params
         );
+
+        // Hard delete meeting chat removals.
+        $DB->execute(
+            "DELETE FROM {msteamsecp_chat_removals}
+              WHERE instanceid = :instanceid AND userid $in_sql",
+            $params
+        );
     }
 
     /**
@@ -392,6 +448,12 @@ class provider implements
 
             // Hard delete watch progress.
             $DB->delete_records('msteamsecp_watch_progress', [
+                'instanceid' => $cm->instance,
+                'userid'     => $userid,
+            ]);
+
+            // Hard delete meeting chat removal.
+            $DB->delete_records('msteamsecp_chat_removals', [
                 'instanceid' => $cm->instance,
                 'userid'     => $userid,
             ]);

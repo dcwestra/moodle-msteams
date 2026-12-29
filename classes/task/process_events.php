@@ -11,6 +11,7 @@ namespace mod_msteamsecp\task;
 
 defined('MOODLE_INTERNAL') || die();
 
+use mod_msteamsecp\sync\chat_cleanup;
 use mod_msteamsecp\sync\post_event_processor;
 
 class process_events extends \core\task\scheduled_task {
@@ -28,6 +29,18 @@ class process_events extends \core\task\scheduled_task {
         } catch (\Throwable $e) {
             mtrace('mod_msteamsecp: post-event processor failed: ' . $e->getMessage());
             throw $e;
+        }
+
+        // Meeting chat cleanup — after attendance, so completions granted in
+        // this run are picked up. It never fails the task: a Graph or
+        // permission problem here must not trip the scheduled task's fail
+        // delay, which would hold up attendance processing for everyone.
+        if (chat_cleanup::is_enabled()) {
+            try {
+                (new chat_cleanup())->run();
+            } catch (\Throwable $e) {
+                mtrace('mod_msteamsecp: meeting chat cleanup failed: ' . $e->getMessage());
+            }
         }
 
         mtrace('mod_msteamsecp: post-event processing complete.');

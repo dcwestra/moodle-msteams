@@ -98,31 +98,6 @@ class mark_recording_complete extends external_api {
             return ['success' => true, 'message' => "Watch threshold reached at {$percent_watched}% (completion not enabled)."];
         }
 
-        $should_grant = true;
-
-        if (($instance->attendance_requirement ?? 'any') === 'all') {
-            // 'all' mode: only grant when every ended occurrence now has credit
-            // (either live attendance or recording watch) for this user.
-            $ended_count = $DB->count_records_select(
-                'msteamsecp_occurrences',
-                "instanceid = :instanceid AND status = 'ended'",
-                ['instanceid' => $instance->id]
-            );
-            $credited_count = $DB->count_records_select(
-                'msteamsecp_attendance',
-                'instanceid = :instanceid AND userid = :userid AND credit_granted = 1',
-                ['instanceid' => $instance->id, 'userid' => $USER->id]
-            );
-            // Count this occurrence's recording credit if not already in the table.
-            $this_credited = $DB->record_exists('msteamsecp_attendance', [
-                'occurrenceid'  => $occurrenceid,
-                'userid'        => $USER->id,
-                'credit_granted'=> 1,
-            ]);
-            $effective_credited = $this_credited ? $credited_count : $credited_count + 1;
-            $should_grant = ($ended_count > 0 && $effective_credited >= $ended_count);
-        }
-
         // Upsert attendance record with recording credit.
         $existing = $DB->get_record('msteamsecp_attendance', [
             'occurrenceid' => $occurrenceid,
@@ -153,7 +128,12 @@ class mark_recording_complete extends external_api {
             ]);
         }
 
-        if ($should_grant) {
+        // With this session's credit recorded, apply the attendance requirement:
+        // one session is enough for "attend at least one"; "attend all" needs
+        // credit on every held session of a finished series. Checked here as
+        // well as in custom_completion because manual completion tracking sets
+        // COMPLETE directly.
+        if (\mod_msteamsecp\completion\attendance_requirement::is_met($instance, (int) $USER->id)) {
             $completion->update_state($cm, \COMPLETION_COMPLETE, $USER->id);
         }
 

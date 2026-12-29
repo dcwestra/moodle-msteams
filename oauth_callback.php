@@ -98,6 +98,12 @@ set_config('delegated_access_token',   $data['access_token'],                   
 set_config('delegated_token_expires',  time() + ($data['expires_in'] ?? 3600),    'mod_msteamsecp');
 set_config('delegated_token_stored_at', time(),                                   'mod_msteamsecp');
 
+// A fresh authorization may be a different account — drop the chat-cleanup
+// token cached from the previous grant so it's re-issued from this one.
+unset_config('delegated_chat_access_token',  'mod_msteamsecp');
+unset_config('delegated_chat_token_expires', 'mod_msteamsecp');
+unset_config('chat_cleanup_auth_failed_at',  'mod_msteamsecp');
+
 redirect(
     new moodle_url('/admin/settings.php', ['section' => 'mod_msteamsecp']),
     get_string('oauth_success', 'mod_msteamsecp'),
